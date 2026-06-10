@@ -1,35 +1,110 @@
 from flask import Flask, request, jsonify
-import hashlib, time
+import hashlib, time, json
+from ecdsa import SigningKey, VerifyingKey, SECP256k1
 
 app = Flask(__name__)
 
+# =========================
+# 🌐 STORAGE
+# =========================
 chain = []
-mempool = []
+mempool = {}
+wallets = {}
 
 COIN_NAME = "SpaceCoin"
-REWARD = 10
 DIFFICULTY = 4
+REWARD = 10
 
 
-def hash_block(block):
-    return hashlib.sha256(str(block).encode()).hexdigest()
+# =========================
+# 🔐 WALLET SYSTEM
+# =========================
+@app.route("/wallet/create", methods=["GET"])
+def create_wallet():
+    sk = SigningKey.generate(curve=SECP256k1)
+    vk = sk.get_verifying_key()
 
+    private_key = sk.to_string().hex()
+    public_key = vk.to_string().hex()
+    address = hashlib.sha256(public_key.encode()).hexdigest()
 
-def create_block(transactions):
-    block = {
-        "index": len(chain),
-        "timestamp": time.time(),
-        "coin": COIN_NAME,
-        "transactions": transactions,
-        "previous_hash": chain[-1]["hash"] if chain else "0"
+    wallets[address] = {
+        "private_key": private_key,
+        "public_key": public_key,
+        "balance": 0
     }
 
+    return jsonify({
+        "address": address,
+        "private_key": private_key,
+        "public_key": public_key
+    })
+
+
+# =========================
+# ✍️ SIGN TRANSACTION
+# =========================
+def verify_signature(pub_key_hex, message, signature_hex):
+    try:
+        vk = VerifyingKey.from_string(
+            bytes.fromhex(pub_key_hex),
+            curve=SECP256k1
+        )
+        return vk.verify(bytes.fromhex(signature_hex), message.encode())
+    except:
+        return False
+
+
+# =========================
+# 💸 CREATE TRANSACTION
+# =========================
+@app.route("/tx", methods=["POST"])
+def create_tx():
+    data = request.json
+
+    sender = data["sender"]
+    receiver = data["receiver"]
+    amount = data["amount"]
+    signature = data["signature"]
+    public_key = data["public_key"]
+
+    message = f"{sender}->{receiver}:{amount}"
+
+    if not verify_signature(public_key, message, signature):
+        return jsonify({"error": "Invalid signature"}), 400
+
+    tx_id = hashlib.sha256(message.encode()).hexdigest()
+
+    mempool[tx_id] = {
+        "sender": sender,
+        "receiver": receiver,
+        "amount": amount,
+        "signature": signature
+    }
+
+    return jsonify({"status": "Transaction added", "tx_id": tx_id})
+
+
+# =========================
+# ⛏️ PROOF OF WORK MINING
+# =========================
+def mine_block(transactions, prev_hash):
     nonce = 0
     target = "0" * DIFFICULTY
 
     while True:
-        block["nonce"] = nonce
-        block_hash = hash_block(block)
+        block = {
+            "index": len(chain),
+            "timestamp": time.time(),
+            "transactions": transactions,
+            "prev_hash": prev_hash,
+            "nonce": nonce,
+            "coin": COIN_NAME
+        }
+
+        block_hash = hashlib.sha256(
+            json.dumps(block, sort_keys=True).encode()
+        ).hexdigest()
 
         if block_hash.startswith(target):
             block["hash"] = block_hash
@@ -38,40 +113,57 @@ def create_block(transactions):
         nonce += 1
 
 
-@app.route("/")
-def home():
-    return f"🚀 {COIN_NAME} Node Running"
+@app.route("/mine", methods=["GET"])
+def mine():
+    global mempool
+
+    reward_tx = {
+        "sender": "SYSTEM",
+        "receiver": "miner",
+        "amount": REWARD
+    }
+
+    transactions = list(mempool.values())
+    transactions.append(reward_tx)
+
+    prev_hash = chain[-1]["hash"] if chain else "0"
+
+    block = mine_block(transactions, prev_hash)
+    chain.append(block)
+
+    mempool = {}
+
+    return jsonify({
+        "message": "Block mined",
+        "block": block
+    })
 
 
-@app.route("/chain")
+# =========================
+# 🔗 BLOCKCHAIN
+# =========================
+@app.route("/chain", methods=["GET"])
 def get_chain():
     return jsonify(chain)
 
 
-@app.route("/tx", methods=["POST"])
-def add_transaction():
-    mempool.append(request.json)
-    return {"status": "Transaction added to SpaceCoin mempool"}
-
-
-@app.route("/mine")
-def mine():
-    reward_tx = {
-        "from": "SYSTEM",
-        "to": "miner",
-        "amount": REWARD,
-        "coin": COIN_NAME
-    }
-
-    mempool.append(reward_tx)
-
-    block = create_block(mempool.copy())
-    chain.append(block)
-    mempool.clear()
-
+@app.route("/")
+def home():
     return {
-        "message": "Block mined successfully",
         "coin": COIN_NAME,
-        "block": block
+        "status": "SpaceCoin Full Node Running",
+        "features": [
+            "Wallet creation",
+            "Signed transactions",
+            "Mempool",
+            "Proof of Work mining",
+            "Blockchain storage"
+        ]
     }
 
+
+# =========================
+# 🚀 RUN (Render uses gunicorn)
+# =========================
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=10000)
